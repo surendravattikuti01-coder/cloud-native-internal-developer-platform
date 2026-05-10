@@ -1,0 +1,215 @@
+# ============================================================
+# ArgoCD ApplicationSet - Multi-Cluster, Multi-Env GitOps
+# Automatically generates ArgoCD Applications for every
+# service across all clusters using Git generator + matrix
+# ============================================================
+
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform-services
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  description: Platform engineering internal services
+  sourceRepos:
+    - 'https://github.com/surendravattikuti01-coder/*'
+    - 'https://charts.bitnami.com/bitnami'
+    - 'https://prometheus-community.github.io/helm-charts'
+  destinations:
+    - namespace: '*'
+      server: '*'
+  clusterResourceWhitelist:
+    - group: '*'
+      kind: '*'
+  namespaceResourceWhitelist:
+    - group: '*'
+      kind: '*'
+  roles:
+    - name: platform-admin
+      description: Platform team full access
+      policies:
+        - p, proj:platform-services:platform-admin, applications, *, platform-services/*, allow
+      groups:
+        - platform-team
+    - name: developer
+      description: Developer read + sync access
+      policies:
+        - p, proj:platform-services:developer, applications, get, platform-services/*, allow
+        - p, proj:platform-services:developer, applications, sync, platform-services/*, allow
+      groups:
+        - developers
+  syncWindows:
+    - kind: allow
+      schedule: '* * * * *'
+      duration: 24h
+      applications:
+        - '*-dev'
+        - '*-staging'
+    - kind: allow
+      schedule: '0 9-17 * * 1-5'
+      duration: 8h
+      applications:
+        - '*-prod'
+      manualSync: true
+---
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: platform-services-matrix
+  namespace: argocd
+spec:
+  generators:
+    - matrix:
+        generators:
+          # Generator 1: List of services from Git
+          - git:
+              repoURL: https://github.com/surendravattikuti01-coder/cloud-native-internal-developer-platform
+              revision: HEAD
+              directories:
+                - path: services/*
+              values:
+                service: '{{path.basename}}'
+          # Generator 2: List of environments
+          - list:
+              elements:
+                - environment: dev
+                  cluster: dev-eks-cluster
+                  server: https://dev.eks.amazonaws.com
+                  namespace: '{{values.service}}-dev'
+                  syncPolicy: automated
+                  targetRevision: develop
+                  valuesFile: values-dev.yaml
+                  replicaCount: '2'
+                  resourceRequests:
+                    cpu: 100m
+                    memory: 128Mi
+                - environment: staging
+                  cluster: staging-eks-cluster
+                  server: https://staging.eks.amazonaws.com
+                  namespace: '{{values.service}}-staging'
+                  syncPolicy: automated
+                  targetRevision: main
+                  valuesFile: values-staging.yaml
+                  replicaCount: '3'
+                  resourceRequests:
+                    cpu: 250m
+                    memory: 256Mi
+                - environment: prod
+                  cluster: prod-eks-cluster
+                  server: https://prod.eks.amazonaws.com
+                  namespace: '{{values.service}}-prod'
+                  syncPolicy: manual
+                  targetRevision: main
+                  valuesFile: values-prod.yaml
+                  replicaCount: '5'
+                  resourceRequests:
+                    cpu: 500m
+                    memory: 512Mi
+  template:
+    metadata:
+      name: '{{values.service}}-{{environment}}'
+      namespace: argocd
+      labels:
+        service: '{{values.service}}'
+        environment: '{{environment}}'
+        managed-by: argocd-applicationset
+      annotations:
+        notifications.argoproj.io/subscribe.on-sync-succeeded.slack: platform-deployments
+        notifications.argoproj.io/subscribe.on-sync-failed.slack: platform-alerts
+        notifications.argoproj.io/subscribe.on-health-degraded.slack: platform-alerts
+    spec:
+      project: platform-services
+      source:
+        repoURL: https://github.com/surendravattikuti01-coder/cloud-native-internal-developer-platform
+        targetRevision: '{{targetRevision}}'
+        path: 'helm/charts/{{values.service}}'
+        helm:
+          releaseName: '{{values.service}}'
+          valueFiles:
+            - '{{valuesFile}}'
+          values: |
+            replicaCount: {{replicaCount}}
+            environment: {{environment}}
+            image:
+              pullPolicy: Always
+            resources:
+              requests:
+                cpu: {{resourceRequests.cpu}}
+                memory: {{resourceRequests.memory}}
+          parameters:
+            - name: cluster
+              value: '{{cluster}}'
+            - name: image.tag
+              value: latest
+      destination:
+        server: '{{server}}'
+        namespace: '{{namespace}}'
+      syncPolicy:
+        {{- if eq syncPolicy "automated" }}
+        automated:
+          prune: true
+          selfHeal: true
+          allowEmpty: false
+        {{- end }}
+        syncOptions:
+          - CreateNamespace=true
+          - PrunePropagationPolicy=foreground
+          - PruneLast=true
+          - RespectIgnoreDifferences=true
+          - ServerSideApply=true
+        retry:
+          limit: 5
+          backoff:
+            duration: 5s
+            factor: 2
+            maxDuration: 3m
+      ignoreDifferences:
+        - group: apps
+          kind: Deployment
+          jsonPointers:
+            - /spec/replicas
+        - group: autoscaling
+          kind: HorizontalPodAutoscaler
+          jqPathExpressions:
+            - .spec.metrics[].resource.target.averageUtilization
+      revisionHistoryLimit: 10
+  syncPolicy:
+    preserveResourcesOnDeletion: false
+---
+# ─── ArgoCD Notifications ConfigMap ──────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-notifications-cm
+  namespace: argocd
+data:
+  service.slack: |
+    token: $slack-token
+  template.app-deployed: |
+    message: |
+      :white_check_mark: *{{.app.metadata.name}}* deployed successfully!
+      *Environment:* {{.app.metadata.labels.environment}}
+      *Revision:* {{.app.status.sync.revision}}
+      *Author:* {{(call .repo.GetCommitMetadata .app.status.sync.revision).Author}}
+      *Message:* {{(call .repo.GetCommitMetadata .app.status.sync.revision).Message}}
+  template.app-sync-failed: |
+    message: |
+      :x: *{{.app.metadata.name}}* sync FAILED!
+      *Environment:* {{.app.metadata.labels.environment}}
+      *Error:* {{.app.status.conditions[0].message}}
+  template.app-health-degraded: |
+    message: |
+      :warning: *{{.app.metadata.name}}* health is DEGRADED!
+      *Environment:* {{.app.metadata.labels.environment}}
+      *Status:* {{.app.status.health.status}}
+  trigger.on-deployed: |
+    - when: app.status.operationState.phase in ['Succeeded'] and app.status.health.status == 'Healthy'
+      send: [app-deployed]
+  trigger.on-sync-failed: |
+    - when: app.status.operationState.phase in ['Error', 'Failed']
+      send: [app-sync-failed]
+  trigger.on-health-degraded: |
+    - when: app.status.health.status == 'Degraded'
+      send: [app-health-degraded]
